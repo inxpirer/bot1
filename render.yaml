@@ -1,0 +1,20 @@
+# Render Blueprint (Infrastructure as Code).
+# In Render: New + > Blueprint > pick the repo containing this folder.
+# Values marked "sync: false" are NOT stored in git - you enter them in the Render dashboard.
+services:
+  - type: web
+    name: discord-stream-bot
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    plan: free
+    healthCheckPath: /
+    autoDeploy: true
+    envVars:
+      - key: DISCORD_TOKEN
+        sync: false
+      - key: TOKENS
+        sync: false
+      - key: GUILD_ID
+        sync: false
+      - key: CHANNEL_ID
+        sync: false

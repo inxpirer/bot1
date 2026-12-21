@@ -1,0 +1,12 @@
+# Never bake secrets or local-only files into the image
+.git
+.env
+.env.*
+!.env.example
+tokens.txt
+node_modules
+.stream-cache
+*.log
+stream-debug.log
+
+README.md
