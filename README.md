@@ -5,6 +5,7 @@ Joins a Discord voice channel with the **camera ON** for one or more accounts at
 - **Camera only, no signal** - nothing is streamed: no image, no video, no ffmpeg, no media frames
 - **Video/voice only** - no audio at all (no mp3, no audio frames)
 - **Not muted, not deafened** - joins with `self_mute: false, self_deaf: false, self_video: true`
+- **Never kicks you out of a VC** - if you (the same account) are already in a voice channel on your own device, the bot does NOT join, move or disconnect you; it waits quietly and joins only after you leave the channel
 - **Render-ready** - Dockerfile (glibc for native WebRTC), HTTP health server on `0.0.0.0:$PORT`, `render.yaml`, graceful `SIGTERM`
 
 ## Folder contents
@@ -48,5 +49,5 @@ npm start
 
 - **Free Render instances sleep** after ~15 min without HTTP traffic. Ping `https://<your-service>.onrender.com/` every 5-10 min (UptimeRobot / cron-job.org) to keep it online.
 - Never commit `.env` or `tokens.txt` - set secrets in Render's Environment tab.
-- The watchdog re-sends camera ON if the flag gets turned off, and leaves + rejoins if the voice connection drops or you get moved/kicked from the channel.
-- When the bot leaves the channel (shutdown/rejoin), the library's leave packet still includes `self_mute: true` with `channel_id: null` - that only applies while leaving, not while sitting in the channel.
+- The watchdog re-sends camera ON if the flag gets turned off, and silently reconnects if the voice connection drops or the bot's own session gets moved.
+- **If you are in a voice channel yourself** (on your phone/PC with the same account): the bot detects your voice session and waits (`⏸️ You are in a voice channel...`) without joining or moving you. When you leave, it joins the target channel automatically. It never sends a "leave voice" packet that could disconnect you - the bot's own broken session is closed silently instead.

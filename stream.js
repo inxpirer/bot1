@@ -90,7 +90,12 @@ async function runAccount(acc, index, lib) {
   const error = (...a) => console.error(tag, ...a);
   const dbg = line => dbgFile(`${tag} ${line}`);
 
-  const ctx = { stopped: false, onFail: null, lastSelfVideo: null, lastSelfMute: null, lastSelfDeaf: null, client: null, streamer: null };
+  const ctx = {
+    stopped: false, onFail: null, lastSelfVideo: null, lastSelfMute: null, lastSelfDeaf: null,
+    client: null, streamer: null,
+    ownSessions: new Map(), // session_id -> channel_id  (every voice session of this account, incl. YOUR own device)
+    inVoiceLogged: null,
+  };
   contexts.push(ctx);
 
   const client = new Client();
@@ -113,33 +118,121 @@ async function runAccount(acc, index, lib) {
     });
   };
 
+  // Close the bot's voice connection WITHOUT sending "leave voice" (op 4, channel_id: null).
+  // Sending that while YOU are in a voice channel on your own device could disconnect/kick you,
+  // because the bot uses the same account. Closing the voice websocket only drops the bot's session.
+  function dropVoiceSilently() {
+    const vc = streamer.voiceConnection;
+    if (!vc) return;
+    const botSid = vc.session_id;
+    const orig = streamer.signalLeaveVoice;
+    streamer.signalLeaveVoice = () => {};
+    try { streamer.leaveVoice(); } catch (e) { /* ignore */ } finally { streamer.signalLeaveVoice = orig; }
+    // forget the bot's own session right away so it never counts as "you are in voice"
+    if (botSid) ctx.ownSessions.delete(botSid);
+  }
+
+  // session_id of the bot's own voice connection (null when the bot is not in voice)
+  function botSessionId() {
+    return (streamer.voiceConnection && streamer.voiceConnection.session_id) || null;
+  }
+
+  // Returns the voice channel id if this account is in a voice channel on YOUR OWN device
+  // (any session that is not the bot's own voice session), otherwise null.
+  function userInVoiceChannel() {
+    if (!client.user) return null;
+    // DM / group call
+    const call = client.voiceStates && client.voiceStates.cache && client.voiceStates.cache.get(client.user.id);
+    if (call && call.channelId) return call.channelId;
+    const botSid = botSessionId();
+    for (const [sid, ch] of ctx.ownSessions) {
+      if (ch && sid !== botSid) return ch;
+    }
+    return null;
+  }
+
+  // Remember every voice session this account currently has (e.g. you are already in a VC)
+  function seedOwnVoiceStates() {
+    if (!client.user) return;
+    const me = client.user.id;
+    for (const g of client.guilds.cache.values()) {
+      const vs = g.voiceStates && g.voiceStates.cache && g.voiceStates.cache.get(me);
+      if (vs && vs.channelId) ctx.ownSessions.set(vs.sessionId || `guild-${g.id}`, vs.channelId);
+    }
+    const call = client.voiceStates && client.voiceStates.cache && client.voiceStates.cache.get(me);
+    if (call && call.channelId) ctx.ownSessions.set(call.sessionId || 'call', call.channelId);
+  }
+
   ctx.stop = () => {
     ctx.stopped = true;
-    try { streamer.leaveVoice(); } catch (e) { /* ignore */ }
+    dropVoiceSilently();
     try { client.destroy(); } catch (e) { /* ignore */ }
   };
 
   client.on('raw', packet => {
     if (!packet || typeof packet.t !== 'string') return;
+
+    // Track voice sessions of this account from guild creation payloads too
+    if (packet.t === 'GUILD_CREATE' && packet.d && packet.d.voice_states && client.user) {
+      for (const vs of packet.d.voice_states) {
+        if (vs.user_id !== client.user.id) continue;
+        const sid = vs.session_id || `guild-${packet.d.id}`;
+        if (vs.channel_id) ctx.ownSessions.set(sid, vs.channel_id);
+        else ctx.ownSessions.delete(sid);
+      }
+    }
+
     if (/^(VOICE_|STREAM_)/.test(packet.t)) {
       if (packet.t === 'VOICE_STATE_UPDATE' && packet.d) {
+        const d = packet.d;
         // only our own voice state is interesting (other users create a lot of noise)
-        if (client.user && packet.d.user_id === client.user.id) {
-          ctx.lastSelfVideo = packet.d.self_video;
-          ctx.lastSelfMute = packet.d.self_mute;
-          ctx.lastSelfDeaf = packet.d.self_deaf;
-          dbg(`OWN VOICE_STATE_UPDATE channel=${packet.d.channel_id} self_video=${packet.d.self_video} self_mute=${packet.d.self_mute} self_deaf=${packet.d.self_deaf} suppress=${packet.d.suppress}`);
+        if (client.user && d.user_id === client.user.id) {
+          const sid = d.session_id || (d.guild_id ? `guild-${d.guild_id}` : 'call');
+          const botSid = botSessionId();
+          const isBotSession = Boolean(botSid && sid === botSid);
+
+          // remember where each session of this account is (null = not in voice)
+          if (d.channel_id) ctx.ownSessions.set(sid, d.channel_id);
+          else {
+            ctx.ownSessions.delete(sid);
+            // clear the fallback entry used when the initial voice state had no session_id
+            if (d.guild_id) ctx.ownSessions.delete(`guild-${d.guild_id}`);
+            else ctx.ownSessions.delete('call');
+          }
+
+          if (isBotSession) {
+            // the bot's own voice session: this is what the camera watchdog watches
+            ctx.lastSelfVideo = d.self_video;
+            ctx.lastSelfMute = d.self_mute;
+            ctx.lastSelfDeaf = d.self_deaf;
+            dbg(`OWN (bot) VOICE_STATE_UPDATE channel=${d.channel_id} self_video=${d.self_video} self_mute=${d.self_mute} self_deaf=${d.self_deaf} suppress=${d.suppress}`);
+            if (ctx.onFail && d.channel_id !== acc.channelId) {
+              // the bot's session was disconnected / moved out of the voice channel
+              const vcNow = streamer.voiceConnection;
+              const wsOpen = Boolean(vcNow && vcNow.ws && vcNow.ws.readyState === 1);
+              if (!d.channel_id && wsOpen) {
+                // stale "left voice" event from an older connection of ours - the current voice ws is still alive
+                dbg('ignoring stale leave event (voice ws still open)');
+              } else {
+                error('⚠️ Disconnected or moved from the voice channel');
+                ctx.onFail(rejoinErr('Disconnected/moved from voice channel'));
+              }
+            }
+          } else {
+            // one of YOUR own devices (same account): never touch your voice state
+            dbg(`OWN (your device) VOICE_STATE_UPDATE channel=${d.channel_id} self_video=${d.self_video} self_mute=${d.self_mute} self_deaf=${d.self_deaf} session=${sid}`);
+            if (d.channel_id && ctx.inVoiceLogged !== d.channel_id) {
+              ctx.inVoiceLogged = d.channel_id;
+              log('⏸️ You are in a voice channel on your own device - I will not move or kick you.');
+            } else if (!d.channel_id && ctx.inVoiceLogged) {
+              ctx.inVoiceLogged = null;
+              log('▶️ You left the voice channel.');
+            }
+          }
         }
       } else {
         dbg(`gateway ${packet.t}`);
       }
-    }
-    if (!ctx.onFail) return;
-    if (packet.t === 'VOICE_STATE_UPDATE' && packet.d && client.user && packet.d.user_id === client.user.id
-      && packet.d.channel_id !== acc.channelId) {
-      // we were disconnected / moved out of the voice channel
-      error('⚠️ Disconnected or moved from the voice channel');
-      ctx.onFail(rejoinErr('Disconnected/moved from voice channel'));
     }
   });
 
@@ -162,6 +255,9 @@ async function runAccount(acc, index, lib) {
   }
   log(`✅ Logged in as ${client.user.tag}`);
 
+  // If you are already in a voice channel on your own device when the bot starts, remember it
+  seedOwnVoiceStates();
+
   let needRejoin = true; // true = (re)join the voice channel; false = only re-send camera ON, stay in the channel
   while (!ctx.stopped) {
     let diag = null;
@@ -171,6 +267,19 @@ async function runAccount(acc, index, lib) {
       ctx.lastSelfDeaf = null;
 
       if (needRejoin || !streamer.voiceConnection) {
+        // If YOU are in a voice channel on your own device, do NOT join/move/kick you.
+        // Wait quietly until you leave, then join. (Heartbeat keeps run.js from restarting us.)
+        let waited = 0;
+        while (!ctx.stopped && userInVoiceChannel()) {
+          if (waited === 0) log('⏸️ You are in a voice channel - not joining/moving you. Waiting until you leave...');
+          else if (waited % 6 === 0) log(`⏸️ Still waiting for you to leave the voice channel (${waited * 5}s)...`);
+          if (process.send) { try { process.send('hb'); } catch (e) { /* ignore */ } }
+          await sleep(5000);
+          waited++;
+        }
+        if (ctx.stopped) break;
+        if (waited > 0) log('▶️ You left the voice channel - joining now...');
+
         dbg('joining voice channel');
         log('📢 Joining voice channel (camera ON, not muted, not deafened)...');
         await withTimeout(streamer.joinVoice(acc.guildId, acc.channelId), 30000, 'Voice join timed out');
@@ -201,16 +310,17 @@ async function runAccount(acc, index, lib) {
         lastTick = nowMs;
         if (lag > 1500) warn(`🐢 Program was frozen for ~${Math.round(lag / 1000)}s (event loop blocked)`);
 
-        // connection health: voice websocket OPEN (1) and WebRTC connected
+        // connection health: the voice websocket must stay OPEN (1).
+        // (WebRTC being connected is not required here - nothing is streamed, so the camera flag works without media.)
         const vc = streamer.voiceConnection;
         const wsState = vc && vc.ws ? vc.ws.readyState : null;
         const rtcReady = Boolean(vc && vc.webRtcConn && vc.webRtcConn.ready);
-        const connOk = rtcReady && wsState === 1;
+        const connOk = wsState === 1;
         if (connOk) { seenHealthy = true; badTicks = 0; } else { badTicks++; }
         if (!seenHealthy && badTicks * 5 >= 60) {
           failRun(rejoinErr('Voice connection not ready after 60s - rejoining'));
         }
-        if (seenHealthy && !connOk) warn(`⚠️ Connection problem (${badTicks * 5}s): ws=${JSON.stringify(wsState)} rtcReady=${rtcReady}`);
+        if (seenHealthy && !connOk) warn(`⚠️ Connection problem (${badTicks * 5}s): voice ws=${JSON.stringify(wsState)}`);
         if (seenHealthy && badTicks * 5 >= 10) {
           failRun(rejoinErr('Connection to Discord lost - rejoining'));
         }
@@ -262,8 +372,9 @@ async function runAccount(acc, index, lib) {
     ctx.onFail = null;
     if (diag) clearInterval(diag);
     if (needRejoin) {
-      // only leave the channel when the voice connection itself is broken
-      try { streamer.leaveVoice(); } catch (e) { /* ignore */ }
+      // Close the bot's broken voice session WITHOUT sending "leave voice" - that way,
+      // if you are in a VC on your own device, you are never disconnected/kicked.
+      dropVoiceSilently();
     }
 
     if (!ctx.stopped) {
