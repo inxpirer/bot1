@@ -93,7 +93,7 @@ async function runAccount(acc, index, lib) {
   const ctx = {
     stopped: false, onFail: null, lastSelfVideo: null, lastSelfMute: null, lastSelfDeaf: null,
     client: null, streamer: null,
-    ownSessions: new Map(), // session_id -> channel_id  (every voice session of this account, incl. YOUR own device)
+    ownSessions: new Map(), // session_id -> channel_id  (voice sessions of this account IN acc.guildId only)
     inVoiceLogged: null,
   };
   contexts.push(ctx);
@@ -137,13 +137,11 @@ async function runAccount(acc, index, lib) {
     return (streamer.voiceConnection && streamer.voiceConnection.session_id) || null;
   }
 
-  // Returns the voice channel id if this account is in a voice channel on YOUR OWN device
-  // (any session that is not the bot's own voice session), otherwise null.
+  // Returns the voice channel id if this account is in a voice channel in THE CONFIGURED GUILD
+  // (acc.guildId) on YOUR OWN device (any session that is not the bot's own voice session), otherwise null.
+  // Voice channels in other servers and DM calls are ignored.
   function userInVoiceChannel() {
     if (!client.user) return null;
-    // DM / group call
-    const call = client.voiceStates && client.voiceStates.cache && client.voiceStates.cache.get(client.user.id);
-    if (call && call.channelId) return call.channelId;
     const botSid = botSessionId();
     for (const [sid, ch] of ctx.ownSessions) {
       if (ch && sid !== botSid) return ch;
@@ -151,16 +149,12 @@ async function runAccount(acc, index, lib) {
     return null;
   }
 
-  // Remember every voice session this account currently has (e.g. you are already in a VC)
+  // Remember the account's voice session in the configured guild (e.g. you are already in a VC there)
   function seedOwnVoiceStates() {
     if (!client.user) return;
-    const me = client.user.id;
-    for (const g of client.guilds.cache.values()) {
-      const vs = g.voiceStates && g.voiceStates.cache && g.voiceStates.cache.get(me);
-      if (vs && vs.channelId) ctx.ownSessions.set(vs.sessionId || `guild-${g.id}`, vs.channelId);
-    }
-    const call = client.voiceStates && client.voiceStates.cache && client.voiceStates.cache.get(me);
-    if (call && call.channelId) ctx.ownSessions.set(call.sessionId || 'call', call.channelId);
+    const g = client.guilds.cache.get(acc.guildId);
+    const vs = g && g.voiceStates && g.voiceStates.cache && g.voiceStates.cache.get(client.user.id);
+    if (vs && vs.channelId) ctx.ownSessions.set(vs.sessionId || `guild-${acc.guildId}`, vs.channelId);
   }
 
   ctx.stop = () => {
@@ -172,11 +166,11 @@ async function runAccount(acc, index, lib) {
   client.on('raw', packet => {
     if (!packet || typeof packet.t !== 'string') return;
 
-    // Track voice sessions of this account from guild creation payloads too
-    if (packet.t === 'GUILD_CREATE' && packet.d && packet.d.voice_states && client.user) {
+    // Track voice sessions of this account from guild creation payloads too - configured guild only
+    if (packet.t === 'GUILD_CREATE' && packet.d && packet.d.id === acc.guildId && packet.d.voice_states && client.user) {
       for (const vs of packet.d.voice_states) {
         if (vs.user_id !== client.user.id) continue;
-        const sid = vs.session_id || `guild-${packet.d.id}`;
+        const sid = vs.session_id || `guild-${acc.guildId}`;
         if (vs.channel_id) ctx.ownSessions.set(sid, vs.channel_id);
         else ctx.ownSessions.delete(sid);
       }
@@ -185,19 +179,19 @@ async function runAccount(acc, index, lib) {
     if (/^(VOICE_|STREAM_)/.test(packet.t)) {
       if (packet.t === 'VOICE_STATE_UPDATE' && packet.d) {
         const d = packet.d;
-        // only our own voice state is interesting (other users create a lot of noise)
-        if (client.user && d.user_id === client.user.id) {
-          const sid = d.session_id || (d.guild_id ? `guild-${d.guild_id}` : 'call');
+        // only our own voice state in the configured guild is interesting
+        // (other users and other servers create a lot of noise)
+        if (client.user && d.user_id === client.user.id && d.guild_id === acc.guildId) {
+          const sid = d.session_id || `guild-${acc.guildId}`;
           const botSid = botSessionId();
           const isBotSession = Boolean(botSid && sid === botSid);
 
-          // remember where each session of this account is (null = not in voice)
+          // remember where each session of this account is in the configured guild (null = not in voice)
           if (d.channel_id) ctx.ownSessions.set(sid, d.channel_id);
           else {
             ctx.ownSessions.delete(sid);
             // clear the fallback entry used when the initial voice state had no session_id
-            if (d.guild_id) ctx.ownSessions.delete(`guild-${d.guild_id}`);
-            else ctx.ownSessions.delete('call');
+            ctx.ownSessions.delete(`guild-${acc.guildId}`);
           }
 
           if (isBotSession) {
